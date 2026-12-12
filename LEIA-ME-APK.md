@@ -40,6 +40,7 @@ O mesmo `index.html` serve a PWA (GitHub Pages) e a APK. Dentro da APK o código
 2. Abre o ficheiro. Se o Android pedir, autoriza "instalar apps desconhecidas" para o browser/Ficheiros. Se o Play Protect avisar, escolhe *Mais detalhes → Instalar mesmo assim*.
 3. Abre a app → toca no indicador **Drive** → escolhe a **mesma conta Google da PWA** → autoriza. A partir daqui liga-se sozinha de cada vez.
 4. Atualizações: instala o APK novo por cima do antigo (mantém os dados).
+5. **Versão anterior:** nos Releases fica sempre também o **"APK anterior"** (a versão que estava antes da última compilação). Serve para voltar atrás se a nova tiver algum problema. Como tem um número de versão mais baixo, o Android só a instala depois de desinstalar a atual: antes disso confirma que o indicador mostra **Drive ✓** (tudo gravado no `dados.json`), porque desinstalar apaga a cópia local.
 
 ## 4. Testes a fazer (≈ 10 min)
 
@@ -49,6 +50,7 @@ O mesmo `index.html` serve a PWA (GitHub Pages) e a APK. Dentro da APK o código
 4. **Recuperação:** Definições do Android → Opções de programador → ligar **"Não manter atividades"**. Tira uma fotografia: ao voltar da câmara a app reabre sozinha na vistoria e mostra "Fotografia recuperada…". Volta a desligar a opção.
 5. **PDF:** com Drive ligado → "PDF guardado no Google Drive". Em modo avião → abre a partilha do Android.
 6. **Voltar:** com uma janela aberta fecha-a; na vistoria, 2 toques seguidos para sair.
+7. **Sincronização:** responde a um item e tira uma fotografia. O indicador passa a "Drive ⟳" e, ~3 s depois, a "Drive ✓". Repete o teste 4 ("Não manter atividades") logo a seguir a uma alteração: ao reabrir, a alteração tem de lá estar.
 
 ## Se algo correr mal
 
