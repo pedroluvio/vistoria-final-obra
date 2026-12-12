@@ -1945,7 +1945,6 @@ function setDriveStatus(s) {
     if (!autosaveTimer) startAutosaveTimer();
     if (sessionReady && dirtyRev > savedRev) scheduleDriveSave(500);
     retryFailedUploads();
-    if (sessionReady) runOriginalsQueue();
   } else stopAutosaveTimer();
 }
 
@@ -2099,36 +2098,40 @@ async function ensureSectionFolder(sectionName) {
 
 // Uploads the actual image bytes (.jpg/.png) into the "Fotografias" subfolder.
 // Returns only the Drive reference — the caller never sees/stores base64.
-// ── Tamanhos das fotografias ──
-// Foto de trabalho: 1600 px, JPEG 80 % (~0,3–0,5 MB) → pasta Fotografias.
-// É a que a app mostra, restaura e põe no PDF. A original (3–6 MB) segue
-// depois, em segundo plano, para a pasta Originais (mesmo nome de ficheiro).
-const PHOTO_WORK_MAX_DIM = 1600;
-const PHOTO_WORK_QUALITY = 0.8;
-const DRIVE_ORIGINALS_SUBFOLDER = 'Originais';
+// ── Fotografias: original primeiro, versão reduzida a seguir ──
+// 1) A ORIGINAL (tal como sai da câmara) vai primeiro para
+//    Fotografias/<secção>. Assim que lá está, a foto conta como guardada e
+//    entra no dados.json (driveId). Serve para consulta.
+// 2) A partir dela gera-se a versão REDUZIDA, que vai para
+//    Miniaturas/<secção> com o mesmo nome (thumbId). É esta que a app
+//    descarrega nos restauros e que entra no PDF.
+// Até a original chegar ao Drive, o ficheiro fica guardado no telemóvel
+// (IndexedDB): se o Android fechar a app ou faltar a rede, o envio
+// retoma-se na próxima abertura da vistoria.
+const PHOTO_REDUCED_MAX_DIM = 1280;
+const PHOTO_REDUCED_QUALITY = 0.75;
+const DRIVE_REDUCED_SUBFOLDER = 'Miniaturas';
 
-// Reduz uma fotografia para a versão de trabalho. Se falhar (formato
-// estranho, pouca memória), devolve a original — nunca bloqueia o envio.
-function makeWorkPhoto(file) {
+// Gera a versão reduzida de uma fotografia (Blob JPEG) ou null se falhar.
+function makeReducedPhoto(blob) {
   return new Promise(function(resolve) {
-    const url = URL.createObjectURL(file);
+    const url = URL.createObjectURL(blob);
     let done = false;
-    const finish = function(b) { if (done) return; done = true; clearTimeout(t); URL.revokeObjectURL(url); resolve(b || file); };
-    const t = setTimeout(function() { finish(null); }, 15000);
+    const finish = function(b) { if (done) return; done = true; clearTimeout(t); URL.revokeObjectURL(url); resolve(b || null); };
+    const t = setTimeout(function() { finish(null); }, 20000);
     const img = new Image();
     img.onload = function() {
       try {
         const nw = img.naturalWidth, nh = img.naturalHeight;
         if (!nw || !nh) { finish(null); return; }
-        const scale = Math.min(1, PHOTO_WORK_MAX_DIM / Math.max(nw, nh));
-        if (scale === 1 && file.size < 700 * 1024) { finish(null); return; }   // já é pequena
+        const scale = Math.min(1, PHOTO_REDUCED_MAX_DIM / Math.max(nw, nh));
         const w = Math.round(nw * scale), h = Math.round(nh * scale);
         const c = document.createElement('canvas');
         c.width = w; c.height = h;
         const g = c.getContext('2d');
         g.fillStyle = '#fff'; g.fillRect(0, 0, w, h);
         g.drawImage(img, 0, 0, w, h);
-        c.toBlob(function(b) { c.width = c.height = 0; finish(b && b.size < file.size ? b : null); }, 'image/jpeg', PHOTO_WORK_QUALITY);
+        c.toBlob(function(b) { c.width = c.height = 0; finish(b); }, 'image/jpeg', PHOTO_REDUCED_QUALITY);
       } catch (e) { finish(null); }
     };
     img.onerror = function() { finish(null); };
@@ -2136,80 +2139,87 @@ function makeWorkPhoto(file) {
   });
 }
 
-async function uploadPhotoToDrive(file, itemId, fixedName) {
-  await ensureProjectFolders();
-  const sectionFolderId = await ensureSectionFolder(getSectionNameFromItemId(itemId));
-  const work = await makeWorkPhoto(file);
-  const metadata = { name: fixedName || buildPhotoFilename(work, itemId), parents: [sectionFolderId] };
+async function driveUploadBlob(blob, name, parentId, mimeType, timeoutMs) {
   const form = new FormData();
-  form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
-  form.append('file', work);
+  form.append('metadata', new Blob([JSON.stringify({ name: name, parents: [parentId] })], { type: 'application/json' }));
+  form.append('file', blob);
   const res = await driveApiFetch(DRIVE_UPLOAD_FILES + '?uploadType=multipart&fields=id,name,mimeType', {
-    method: 'POST',
-    body: form,
+    method: 'POST', body: form, timeoutMs: timeoutMs || DRIVE_FETCH_TIMEOUT_MS,
   });
   if (!res.ok) throw new Error('Falha ao enviar fotografia para o Drive (' + res.status + ')');
   const data = await res.json();
-  return { driveId: data.id, name: data.name, mimeType: data.mimeType || work.type || file.type, reduced: work !== file };
+  return { id: data.id, name: data.name, mimeType: data.mimeType || mimeType };
 }
 
-// ── Originais: fila em segundo plano, uma de cada vez ──
-// Só começa depois de a foto de trabalho estar no Drive e no dados.json, por
-// isso nunca atrasa a vistoria. Se falhar, volta a tentar mais tarde. Fica
-// só em memória: se o Android fechar a app antes do envio, a original
-// perde-se (a foto de trabalho, essa, já está segura no Drive).
-const _originalsQueue = [];
-let _originalsRunning = false;
-const _originalsFolderIds = {};   // secção -> id em Originais/<secção>
-
-async function ensureOriginalsFolder(sectionName) {
+const _reducedFolderIds = {};   // pasta do projeto + secção -> id de Miniaturas/<secção>
+async function ensureReducedFolder(sectionName) {
   const key = driveState.parentFolderId + '|' + (sectionName || '');
-  if (_originalsFolderIds[key]) return _originalsFolderIds[key];
-  const root = await findOrCreateFolder(DRIVE_ORIGINALS_SUBFOLDER, driveState.parentFolderId);
-  const id = sectionName ? await findOrCreateFolder(sectionName, root) : root;
-  _originalsFolderIds[key] = id;
-  return id;
+  if (_reducedFolderIds[key]) return _reducedFolderIds[key];
+  const rootKey = driveState.parentFolderId + '|';
+  if (!_reducedFolderIds[rootKey]) _reducedFolderIds[rootKey] = await findOrCreateFolder(DRIVE_REDUCED_SUBFOLDER, driveState.parentFolderId);
+  if (sectionName) _reducedFolderIds[key] = await findOrCreateFolder(sectionName, _reducedFolderIds[rootKey]);
+  return _reducedFolderIds[key];
 }
 
-function queueOriginalUpload(entry, itemId, file) {
-  _originalsQueue.push({ entry: entry, itemId: itemId, file: file, tries: 0 });
-  runOriginalsQueue();
+// Original → Fotografias/<secção>. Ficheiros grandes: limite de tempo largo.
+async function uploadOriginalToDrive(blob, itemId, name) {
+  await ensureProjectFolders();
+  const folderId = await ensureSectionFolder(getSectionNameFromItemId(itemId));
+  return driveUploadBlob(blob, name, folderId, blob.type || 'image/jpeg', 240000);
 }
 
-async function runOriginalsQueue() {
-  if (_originalsRunning) return;
-  _originalsRunning = true;
-  try {
-    while (_originalsQueue.length && driveState.connected) {
-      const job = _originalsQueue[0];
-      // a fotografia foi apagada entretanto: não enviar
-      const cur = function() { return (state.photos[job.itemId] || []).find(function(p) { return p && p.driveId === job.entry.driveId; }); };
-      if (!cur()) { _originalsQueue.shift(); continue; }
-      try {
-        await ensureProjectFolders();
-        const folderId = await ensureOriginalsFolder(getSectionNameFromItemId(job.itemId));
-        const form = new FormData();
-        form.append('metadata', new Blob([JSON.stringify({ name: job.entry.name, parents: [folderId] })], { type: 'application/json' }));
-        form.append('file', job.file);
-        const res = await driveApiFetch(DRIVE_UPLOAD_FILES + '?uploadType=multipart&fields=id', { method: 'POST', body: form, timeoutMs: 180000 });
-        if (!res.ok) throw new Error('Falha ao enviar original (' + res.status + ')');
-        const data = await res.json();
-        _originalsQueue.shift();
-        const live = cur();
-        if (live) {
-          live.origId = data.id;
-          saveState();
-        } else {
-          driveApiFetch(DRIVE_API_FILES + '/' + data.id, { method: 'DELETE' }).catch(function() {});
-        }
-      } catch (e) {
-        console.warn('Original por enviar (nova tentativa mais tarde):', e);
-        job.tries++;
-        _originalsQueue.push(_originalsQueue.shift());   // passa para o fim da fila
-        await new Promise(function(r) { setTimeout(r, Math.min(120000, 5000 * Math.pow(2, Math.min(job.tries, 5)))); });
-      }
-    }
-  } finally { _originalsRunning = false; }
+// Reduzida → Miniaturas/<secção>, gerada a partir da original.
+async function uploadReducedToDrive(originalBlob, itemId, name) {
+  const reduced = await makeReducedPhoto(originalBlob);
+  if (!reduced) throw new Error('Não foi possível gerar a versão reduzida');
+  await ensureProjectFolders();
+  const folderId = await ensureReducedFolder(getSectionNameFromItemId(itemId));
+  const up = await driveUploadBlob(reduced, name, folderId, 'image/jpeg');
+  return { id: up.id, blob: reduced };
+}
+
+// Fotografia antiga (sem versão reduzida): gera-a a partir da original já
+// descarregada e envia-a, para que os próximos restauros sejam leves.
+const _backfillInFlight = {};
+function backfillReduced(driveId, originalBlob) {
+  if (_backfillInFlight[driveId] || !driveState.connected || !sessionReady) return;
+  let found = null, itemId = null;
+  for (const id in state.photos) {
+    const e = (state.photos[id] || []).find(function(p) { return p && p.driveId === driveId; });
+    if (e) { found = e; itemId = id; break; }
+  }
+  if (!found || found.thumbId) return;
+  _backfillInFlight[driveId] = true;
+  uploadReducedToDrive(originalBlob, itemId, found.name || (driveId + '.jpg')).then(function(r) {
+    found.thumbId = r.id;
+    saveState();
+  }).catch(function(e) { console.warn('Versão reduzida não criada:', e); })
+    .finally(function() { delete _backfillInFlight[driveId]; });
+}
+
+// ── Fila persistente de envios (IndexedDB, store "q") ──
+// Registo: { key, folder, itemId, name, mimeType, blob, origId?, ts }
+async function qStore(mode) {
+  const db = await thumbDb();
+  if (!db || !db.objectStoreNames.contains('q')) return null;
+  return db.transaction('q', mode).objectStore('q');
+}
+async function qPut(rec) {
+  try { const st = await qStore('readwrite'); if (st) st.put(rec, rec.key); } catch (e) { console.warn('Fila de envio indisponível:', e); }
+}
+async function qDelete(key) {
+  try { const st = await qStore('readwrite'); if (st) st.delete(key); } catch (e) {}
+}
+async function qAll() {
+  const st = await qStore('readonly').catch(function() { return null; });
+  if (!st) return [];
+  return new Promise(function(resolve) {
+    try {
+      const r = st.getAll();
+      r.onsuccess = function() { resolve(r.result || []); };
+      r.onerror = function() { resolve([]); };
+    } catch (e) { resolve([]); }
+  });
 }
 
 function blobToDataUrl(blob) {
@@ -2267,13 +2277,16 @@ function downscaleImageToObjectUrl(srcUrl, maxDim) {
 
 const PHOTO_THUMB_MAX_DIM = 360;
 
-async function fetchPhotoBlob(driveId) {
+// Miniatura para o ecrã: cache local → versão reduzida do Drive (thumbId) →
+// original (só fotografias antigas, e nesse caso cria-se logo a reduzida).
+async function fetchPhotoBlob(driveId, thumbId) {
   if (photoBlobCache[driveId]) return photoBlobCache[driveId];
   const cached = await thumbGet(driveId);
   if (cached) { photoBlobCache[driveId] = URL.createObjectURL(cached); return photoBlobCache[driveId]; }
-  const res = await driveApiFetch(DRIVE_API_FILES + '/' + driveId + '?alt=media');
+  const res = await driveApiFetch(DRIVE_API_FILES + '/' + (thumbId || driveId) + '?alt=media');
   if (!res.ok) throw new Error('Não foi possível obter a fotografia do Drive (' + res.status + ')');
   const fullBlob = await res.blob();
+  if (!thumbId) backfillReduced(driveId, fullBlob);
   const fullUrl = URL.createObjectURL(fullBlob);
   try {
     const thumbUrl = await downscaleImageToObjectUrl(fullUrl, PHOTO_THUMB_MAX_DIM);
@@ -2311,9 +2324,13 @@ async function resolvePhotoDataUrl(entry) {
   if (photoDataUrlCache[key]) return photoDataUrlCache[key];
 
   if (entry.driveId) {
-    const dataUrl = await fetchPhotoDataUrl(entry.driveId);
+    // PDF: usa a versão reduzida; a original só para fotografias antigas
+    const dataUrl = await fetchPhotoDataUrl(entry.thumbId || entry.driveId);
     photoDataUrlCache[key] = dataUrl;
     return dataUrl;
+  }
+  if (entry._rec && entry._rec.blob) {
+    try { return await blobToDataUrl(entry._rec.blob); } catch (e) {}
   }
   const cachedBlobUrl = photoBlobCache[key];
   if (cachedBlobUrl) {
@@ -2335,7 +2352,7 @@ function getCleanPhotosForExport() {
   for (const id in state.photos) {
     const clean = (state.photos[id] || [])
       .filter(function(p) { return p && p.driveId; })
-      .map(function(p) { const o = { driveId: p.driveId, name: p.name, mimeType: p.mimeType }; if (p.origId) o.origId = p.origId; return o; });
+      .map(function(p) { const o = { driveId: p.driveId, name: p.name, mimeType: p.mimeType }; if (p.thumbId) o.thumbId = p.thumbId; return o; });
     if (clean.length) out[id] = clean;
   }
   return out;
@@ -2474,7 +2491,7 @@ async function hydratePhotosFromState() {
   const jobs = [];
   for (const id in state.photos) {
     for (const ref of (state.photos[id] || [])) {
-      if (ref && ref.driveId && !photoBlobCache[ref.driveId]) jobs.push({ itemId: id, driveId: ref.driveId });
+      if (ref && ref.driveId && !photoBlobCache[ref.driveId]) jobs.push({ itemId: id, driveId: ref.driveId, thumbId: ref.thumbId });
     }
   }
   if (!jobs.length) return;
@@ -2489,7 +2506,7 @@ async function hydratePhotosFromState() {
   let failed = 0;
   await mapLimit(jobs, 3, async function(job) {
     if (run !== _hydrateRun) return;      // outra vistoria entretanto aberta
-    try { await fetchPhotoBlob(job.driveId); markRow(job.itemId); }
+    try { await fetchPhotoBlob(job.driveId, job.thumbId); markRow(job.itemId); }
     catch (e) { failed++; console.warn('Falha ao carregar foto', job.driveId, e); }
   });
   if (flushTimer) { clearTimeout(flushTimer); flushRows(); }
@@ -2506,8 +2523,12 @@ function thumbDb() {
   _thumbDbPromise = new Promise(function(resolve) {
     try {
       if (!window.indexedDB) { resolve(null); return; }
-      const req = indexedDB.open(THUMB_DB, 1);
-      req.onupgradeneeded = function() { req.result.createObjectStore('t'); };
+      const req = indexedDB.open(THUMB_DB, 2);
+      req.onupgradeneeded = function() {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('t')) db.createObjectStore('t');   // miniaturas do ecrã
+        if (!db.objectStoreNames.contains('q')) db.createObjectStore('q');   // fotografias por enviar
+      };
       req.onsuccess = function() { resolve(req.result); };
       req.onerror = function() { resolve(null); };
       req.onblocked = function() { resolve(null); };
@@ -2578,13 +2599,31 @@ async function reconcilePhotosWithDrive() {
     if (!(m[1] in state.answers)) { orphanNoItem++; return; }
     found.push({ itemId: m[1], ts: +m[2], seq: +m[3], file: f });
   });
+  // Liga cada original à sua versão reduzida (Miniaturas/<secção>, mesmo nome)
+  try {
+    const redRoot = await findFolder(DRIVE_REDUCED_SUBFOLDER, driveState.parentFolderId);
+    if (redRoot) {
+      const byName = {};
+      const lvl1 = await listDriveChildren(redRoot);
+      let reds = lvl1.filter(function(f) { return f.mimeType !== DRIVE_FOLDER_MIME; });
+      for (const fo of lvl1.filter(function(f) { return f.mimeType === DRIVE_FOLDER_MIME; })) reds = reds.concat(await listDriveChildren(fo.id));
+      reds.forEach(function(f) { byName[f.name] = f.id; });
+      let linked = 0;
+      const link = function(p) { if (p && p.driveId && !p.thumbId && byName[p.name]) { p.thumbId = byName[p.name]; linked++; } };
+      for (const id in state.photos) (state.photos[id] || []).forEach(link);
+      found.forEach(function(x) { x.thumbId = byName[x.file.name]; });
+      if (linked) saveState();
+    }
+  } catch (e) { console.warn('Não foi possível ler a pasta Miniaturas:', e); }
   if (orphanNoItem) console.warn(orphanNoItem + ' fotografia(s) no Drive pertencem a itens que não existem nesta configuração (nº de quartos/IS).');
   if (!found.length) return 0;
   found.sort(function(a, b) { return a.ts - b.ts || a.seq - b.seq; });
   const touched = {};
   found.forEach(function(x) {
     state.photos[x.itemId] = state.photos[x.itemId] || [];
-    state.photos[x.itemId].push({ driveId: x.file.id, name: x.file.name, mimeType: x.file.mimeType, status: 'done' });
+    const e = { driveId: x.file.id, name: x.file.name, mimeType: x.file.mimeType, status: 'done' };
+    if (x.thumbId) e.thumbId = x.thumbId;
+    state.photos[x.itemId].push(e);
     touched[x.itemId] = 1;
   });
   saveState();
@@ -2881,6 +2920,7 @@ async function startApp() {
 
   // Segundo plano: miniaturas e fotografias do Drive em falta no dados.json
   hydratePhotosFromState();
+  resumePendingUploads().catch(function(e) { console.warn('Retoma de envios falhou:', e); });
   if (driveState.connected) {
     reconcilePhotosWithDrive().catch(function(e) { console.warn('Verificação de fotografias no Drive falhou:', e); });
   }
@@ -3307,8 +3347,11 @@ async function processPhotoFiles(files, id) {
         photoBlobCache[tempKey] = rawPreviewUrl; // fallback: mantém a original se a miniatura falhar
       }
 
-      // _file fica só em memória para poder repetir o envio se falhar
-      const entry = { driveId: null, tempKey: tempKey, name: file.name, mimeType: file.type, status: 'uploading', _file: file };
+      // A original fica guardada no telemóvel até chegar ao Drive
+      const rec = { key: tempKey, folder: buildProjectFolderName(), itemId: id, name: buildPhotoFilename(file, id),
+                    mimeType: file.type || 'image/jpeg', blob: file, ts: Date.now() };
+      await qPut(rec);
+      const entry = { driveId: null, tempKey: tempKey, name: rec.name, mimeType: rec.mimeType, status: 'uploading', _rec: rec };
       state.photos[id].push(entry);
       renderPhotoRow(id);
 
@@ -3332,39 +3375,59 @@ async function processPhotoFiles(files, id) {
 // ════════════════════════════════════════
 //  APK — câmara nativa, recuperação após o Android fechar a app, botão "voltar"
 // ════════════════════════════════════════
-// Envia (ou reenvia) uma fotografia e grava logo a referência no dados.json.
+// Envia (ou retoma) uma fotografia: 1) original → Fotografias e dados.json;
+// 2) reduzida → Miniaturas. Só sai da fila do telemóvel no fim.
 async function uploadPhotoEntry(entry, id) {
-  if (!entry._file) return false;
-  entry.status = 'uploading';
-  renderPhotoRow(id);
+  const rec = entry._rec;
+  if (!rec || entry._busy) return false;
+  entry._busy = true;
   try {
-    const original = entry._file;
-    const uploaded = await uploadPhotoToDrive(original, id);
-    const tempKey = entry.tempKey;
-    photoBlobCache[uploaded.driveId] = photoBlobCache[tempKey];
-    delete photoBlobCache[tempKey];
-    if (photoBlobCache[uploaded.driveId]) thumbPutFromUrl(uploaded.driveId, photoBlobCache[uploaded.driveId]);
-    entry.driveId = uploaded.driveId;
-    entry.name = uploaded.name;
-    entry.mimeType = uploaded.mimeType;
-    entry.status = 'done';
-    delete entry.tempKey;
-    delete entry._file;
-    saveState();                    // cópia local já
-    scheduleDriveSave(800);         // e dados.json no Drive logo a seguir, não 15 s depois
-    renderPhotoRow(id);
-    if (uploaded.reduced) queueOriginalUpload(entry, id, original);
+    if (!entry.driveId) {
+      entry.status = 'uploading';
+      renderPhotoRow(id);
+      const up = await uploadOriginalToDrive(rec.blob, id, rec.name);
+      const tempKey = entry.tempKey;
+      if (photoBlobCache[tempKey]) {
+        photoBlobCache[up.id] = photoBlobCache[tempKey];
+        delete photoBlobCache[tempKey];
+        thumbPutFromUrl(up.id, photoBlobCache[up.id]);
+      }
+      entry.driveId = up.id;
+      entry.name = up.name;
+      entry.mimeType = up.mimeType;
+      entry.status = 'done';
+      delete entry.tempKey;
+      rec.origId = up.id;
+      qPut(rec);
+      saveState();                    // a original já está segura: cópia local já
+      scheduleDriveSave(800);         // e dados.json no Drive logo a seguir
+      renderPhotoRow(id);
+    }
+    if (!entry.thumbId) {
+      try {
+        const r = await uploadReducedToDrive(rec.blob, id, entry.name);
+        entry.thumbId = r.id;
+        saveState();
+      } catch (e) {
+        rec.tries = (rec.tries || 0) + 1;
+        console.warn('Versão reduzida por enviar (tentativa ' + rec.tries + '):', e);
+        if (rec.tries < 3) { qPut(rec); return true; }   // repete mais tarde
+        // desiste: será criada a partir da original no próximo restauro
+      }
+    }
+    qDelete(rec.key);
+    delete entry._rec;
     return true;
   } catch (err) {
     console.warn('Falha ao enviar foto:', err);
     entry.status = 'failed';
-    showToast('Falha ao enviar fotografia — toca no ! para repetir.');
+    showToast('Falha ao enviar fotografia — fica guardada no telemóvel e repete sozinha (ou toca no !).');
     renderPhotoRow(id);
     return false;
-  }
+  } finally { entry._busy = false; }
 }
 
-// Repete os envios falhados (ao voltar a ligar o Drive, ou ao tocar no "!").
+// Repete os envios pendentes (ao voltar a ligar o Drive, ou ao tocar no "!").
 let _retryingUploads = false;
 async function retryFailedUploads() {
   if (_retryingUploads || !driveState.connected || !sessionReady) return;
@@ -3372,10 +3435,45 @@ async function retryFailedUploads() {
   try {
     for (const id in state.photos) {
       for (const entry of (state.photos[id] || []).slice()) {
-        if (entry && entry.status === 'failed' && entry._file && driveState.connected) await uploadPhotoEntry(entry, id);
+        if (entry && entry._rec && entry.status !== 'uploading' && driveState.connected) await uploadPhotoEntry(entry, id);
       }
     }
   } finally { _retryingUploads = false; }
+}
+
+// No arranque da vistoria: volta a pôr no ecrã as fotografias que ficaram
+// por enviar (app fechada pelo Android, sem rede...) e retoma o envio.
+async function resumePendingUploads() {
+  const folder = buildProjectFolderName();
+  const recs = (await qAll()).filter(function(r) { return r && r.folder === folder && r.blob; });
+  if (!recs.length) return;
+  recs.sort(function(a, b) { return a.ts - b.ts; });
+  for (const rec of recs) {
+    if (!(rec.itemId in state.answers)) continue;
+    state.photos[rec.itemId] = state.photos[rec.itemId] || [];
+    let entry = rec.origId ? state.photos[rec.itemId].find(function(p) { return p && p.driveId === rec.origId; }) : null;
+    if (rec.origId && !entry) {
+      // a original chegou ao Drive mas a referência não: repõe-na
+      entry = { driveId: rec.origId, name: rec.name, mimeType: rec.mimeType, status: 'done' };
+      state.photos[rec.itemId].push(entry);
+    }
+    if (!entry) {
+      entry = { driveId: null, tempKey: rec.key, name: rec.name, mimeType: rec.mimeType, status: 'failed' };
+      try {
+        const raw = URL.createObjectURL(rec.blob);
+        photoBlobCache[rec.key] = await downscaleImageToObjectUrl(raw, PHOTO_THUMB_MAX_DIM);
+        URL.revokeObjectURL(raw);
+      } catch (e) {}
+      state.photos[rec.itemId].push(entry);
+    }
+    entry._rec = rec;
+    renderPhotoRow(rec.itemId);
+    const wrap = document.getElementById('obs-wrap-' + rec.itemId);
+    if (wrap) wrap.style.display = 'block';
+  }
+  saveState();
+  showToast(recs.length + ' fotografia(s) por enviar — a retomar o envio.');
+  retryFailedUploads();
 }
 
 const PENDING_PHOTO_KEY = 'vistoria_pending_photo_v1';
@@ -3538,7 +3636,7 @@ function renderPhotoRow(id) {
     failBadge.title = 'Falha ao enviar para o Drive — tocar para repetir';
     failBadge.onclick = (e) => {
       e.stopPropagation();
-      if (!entry._file) { showToast('Esta fotografia já não está disponível — tira-a novamente.'); return; }
+      if (!entry._rec) { showToast('Esta fotografia já não está disponível — tira-a novamente.'); return; }
       if (!driveState.connected) { showToast('Liga o Drive (indicador no topo) para enviar.'); return; }
       uploadPhotoEntry(entry, id);
     };
@@ -3599,7 +3697,8 @@ async function removePhoto(itemId, idx) {
   // sem esperar pela chamada ao Drive (que pode falhar sem consequências
   // graves: o ficheiro fica "orphan" no Drive mas não afeta a vistoria).
   const driveId = entry.driveId;
-  const origId = entry.origId;
+  const thumbId = entry.thumbId;
+  if (entry._rec) qDelete(entry._rec.key);
   const key = driveId || entry.tempKey;
   if (key && photoBlobCache[key]) {
     URL.revokeObjectURL(photoBlobCache[key]);
@@ -3615,7 +3714,7 @@ async function removePhoto(itemId, idx) {
     driveApiFetch(DRIVE_API_FILES + '/' + driveId, { method: 'DELETE' }).catch(function(e) {
       console.warn('Não foi possível apagar a foto no Drive:', e);
     });
-    if (origId) driveApiFetch(DRIVE_API_FILES + '/' + origId, { method: 'DELETE' }).catch(function() {});
+    if (thumbId) driveApiFetch(DRIVE_API_FILES + '/' + thumbId, { method: 'DELETE' }).catch(function() {});
   }
 }
 
