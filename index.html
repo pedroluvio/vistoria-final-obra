@@ -1945,6 +1945,7 @@ function setDriveStatus(s) {
     if (!autosaveTimer) startAutosaveTimer();
     if (sessionReady && dirtyRev > savedRev) scheduleDriveSave(500);
     retryFailedUploads();
+    if (sessionReady) runOriginalsQueue();
   } else stopAutosaveTimer();
 }
 
@@ -2098,20 +2099,117 @@ async function ensureSectionFolder(sectionName) {
 
 // Uploads the actual image bytes (.jpg/.png) into the "Fotografias" subfolder.
 // Returns only the Drive reference — the caller never sees/stores base64.
-async function uploadPhotoToDrive(file, itemId) {
+// ── Tamanhos das fotografias ──
+// Foto de trabalho: 1600 px, JPEG 80 % (~0,3–0,5 MB) → pasta Fotografias.
+// É a que a app mostra, restaura e põe no PDF. A original (3–6 MB) segue
+// depois, em segundo plano, para a pasta Originais (mesmo nome de ficheiro).
+const PHOTO_WORK_MAX_DIM = 1600;
+const PHOTO_WORK_QUALITY = 0.8;
+const DRIVE_ORIGINALS_SUBFOLDER = 'Originais';
+
+// Reduz uma fotografia para a versão de trabalho. Se falhar (formato
+// estranho, pouca memória), devolve a original — nunca bloqueia o envio.
+function makeWorkPhoto(file) {
+  return new Promise(function(resolve) {
+    const url = URL.createObjectURL(file);
+    let done = false;
+    const finish = function(b) { if (done) return; done = true; clearTimeout(t); URL.revokeObjectURL(url); resolve(b || file); };
+    const t = setTimeout(function() { finish(null); }, 15000);
+    const img = new Image();
+    img.onload = function() {
+      try {
+        const nw = img.naturalWidth, nh = img.naturalHeight;
+        if (!nw || !nh) { finish(null); return; }
+        const scale = Math.min(1, PHOTO_WORK_MAX_DIM / Math.max(nw, nh));
+        if (scale === 1 && file.size < 700 * 1024) { finish(null); return; }   // já é pequena
+        const w = Math.round(nw * scale), h = Math.round(nh * scale);
+        const c = document.createElement('canvas');
+        c.width = w; c.height = h;
+        const g = c.getContext('2d');
+        g.fillStyle = '#fff'; g.fillRect(0, 0, w, h);
+        g.drawImage(img, 0, 0, w, h);
+        c.toBlob(function(b) { c.width = c.height = 0; finish(b && b.size < file.size ? b : null); }, 'image/jpeg', PHOTO_WORK_QUALITY);
+      } catch (e) { finish(null); }
+    };
+    img.onerror = function() { finish(null); };
+    img.src = url;
+  });
+}
+
+async function uploadPhotoToDrive(file, itemId, fixedName) {
   await ensureProjectFolders();
   const sectionFolderId = await ensureSectionFolder(getSectionNameFromItemId(itemId));
-  const metadata = { name: buildPhotoFilename(file, itemId), parents: [sectionFolderId] };
+  const work = await makeWorkPhoto(file);
+  const metadata = { name: fixedName || buildPhotoFilename(work, itemId), parents: [sectionFolderId] };
   const form = new FormData();
   form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
-  form.append('file', file);
+  form.append('file', work);
   const res = await driveApiFetch(DRIVE_UPLOAD_FILES + '?uploadType=multipart&fields=id,name,mimeType', {
     method: 'POST',
     body: form,
   });
   if (!res.ok) throw new Error('Falha ao enviar fotografia para o Drive (' + res.status + ')');
   const data = await res.json();
-  return { driveId: data.id, name: data.name, mimeType: data.mimeType || file.type };
+  return { driveId: data.id, name: data.name, mimeType: data.mimeType || work.type || file.type, reduced: work !== file };
+}
+
+// ── Originais: fila em segundo plano, uma de cada vez ──
+// Só começa depois de a foto de trabalho estar no Drive e no dados.json, por
+// isso nunca atrasa a vistoria. Se falhar, volta a tentar mais tarde. Fica
+// só em memória: se o Android fechar a app antes do envio, a original
+// perde-se (a foto de trabalho, essa, já está segura no Drive).
+const _originalsQueue = [];
+let _originalsRunning = false;
+const _originalsFolderIds = {};   // secção -> id em Originais/<secção>
+
+async function ensureOriginalsFolder(sectionName) {
+  const key = driveState.parentFolderId + '|' + (sectionName || '');
+  if (_originalsFolderIds[key]) return _originalsFolderIds[key];
+  const root = await findOrCreateFolder(DRIVE_ORIGINALS_SUBFOLDER, driveState.parentFolderId);
+  const id = sectionName ? await findOrCreateFolder(sectionName, root) : root;
+  _originalsFolderIds[key] = id;
+  return id;
+}
+
+function queueOriginalUpload(entry, itemId, file) {
+  _originalsQueue.push({ entry: entry, itemId: itemId, file: file, tries: 0 });
+  runOriginalsQueue();
+}
+
+async function runOriginalsQueue() {
+  if (_originalsRunning) return;
+  _originalsRunning = true;
+  try {
+    while (_originalsQueue.length && driveState.connected) {
+      const job = _originalsQueue[0];
+      // a fotografia foi apagada entretanto: não enviar
+      const cur = function() { return (state.photos[job.itemId] || []).find(function(p) { return p && p.driveId === job.entry.driveId; }); };
+      if (!cur()) { _originalsQueue.shift(); continue; }
+      try {
+        await ensureProjectFolders();
+        const folderId = await ensureOriginalsFolder(getSectionNameFromItemId(job.itemId));
+        const form = new FormData();
+        form.append('metadata', new Blob([JSON.stringify({ name: job.entry.name, parents: [folderId] })], { type: 'application/json' }));
+        form.append('file', job.file);
+        const res = await driveApiFetch(DRIVE_UPLOAD_FILES + '?uploadType=multipart&fields=id', { method: 'POST', body: form, timeoutMs: 180000 });
+        if (!res.ok) throw new Error('Falha ao enviar original (' + res.status + ')');
+        const data = await res.json();
+        _originalsQueue.shift();
+        const live = cur();
+        if (live) {
+          live.origId = data.id;
+          saveState();
+        } else {
+          driveApiFetch(DRIVE_API_FILES + '/' + data.id, { method: 'DELETE' }).catch(function() {});
+        }
+      } catch (e) {
+        console.warn('Original por enviar (nova tentativa mais tarde):', e);
+        job.tries++;
+        _originalsQueue.push(_originalsQueue.shift());   // passa para o fim da fila
+        await new Promise(function(r) { setTimeout(r, Math.min(120000, 5000 * Math.pow(2, Math.min(job.tries, 5)))); });
+      }
+    }
+  } finally { _originalsRunning = false; }
 }
 
 function blobToDataUrl(blob) {
@@ -2237,7 +2335,7 @@ function getCleanPhotosForExport() {
   for (const id in state.photos) {
     const clean = (state.photos[id] || [])
       .filter(function(p) { return p && p.driveId; })
-      .map(function(p) { return { driveId: p.driveId, name: p.name, mimeType: p.mimeType }; });
+      .map(function(p) { const o = { driveId: p.driveId, name: p.name, mimeType: p.mimeType }; if (p.origId) o.origId = p.origId; return o; });
     if (clean.length) out[id] = clean;
   }
   return out;
@@ -3240,7 +3338,8 @@ async function uploadPhotoEntry(entry, id) {
   entry.status = 'uploading';
   renderPhotoRow(id);
   try {
-    const uploaded = await uploadPhotoToDrive(entry._file, id);
+    const original = entry._file;
+    const uploaded = await uploadPhotoToDrive(original, id);
     const tempKey = entry.tempKey;
     photoBlobCache[uploaded.driveId] = photoBlobCache[tempKey];
     delete photoBlobCache[tempKey];
@@ -3254,6 +3353,7 @@ async function uploadPhotoEntry(entry, id) {
     saveState();                    // cópia local já
     scheduleDriveSave(800);         // e dados.json no Drive logo a seguir, não 15 s depois
     renderPhotoRow(id);
+    if (uploaded.reduced) queueOriginalUpload(entry, id, original);
     return true;
   } catch (err) {
     console.warn('Falha ao enviar foto:', err);
@@ -3499,6 +3599,7 @@ async function removePhoto(itemId, idx) {
   // sem esperar pela chamada ao Drive (que pode falhar sem consequências
   // graves: o ficheiro fica "orphan" no Drive mas não afeta a vistoria).
   const driveId = entry.driveId;
+  const origId = entry.origId;
   const key = driveId || entry.tempKey;
   if (key && photoBlobCache[key]) {
     URL.revokeObjectURL(photoBlobCache[key]);
@@ -3514,6 +3615,7 @@ async function removePhoto(itemId, idx) {
     driveApiFetch(DRIVE_API_FILES + '/' + driveId, { method: 'DELETE' }).catch(function(e) {
       console.warn('Não foi possível apagar a foto no Drive:', e);
     });
+    if (origId) driveApiFetch(DRIVE_API_FILES + '/' + origId, { method: 'DELETE' }).catch(function() {});
   }
 }
 
