@@ -130,11 +130,14 @@ jobs:
           fi
           rm -rf prev-apk && mkdir prev-apk
           gh release download apk-latest --pattern '*.apk' --dir prev-apk
+          # A etiqueta apk-anterior fica no commit atual: o token das Actions não
+          # pode criar etiquetas em commits antigos cujo workflow era diferente
+          # (erro 403). O commit de origem do APK fica indicado nas notas.
           gh release delete apk-anterior --yes --cleanup-tag || true
           gh release create apk-anterior prev-apk/*.apk \
             --title "APK anterior — ${PREV_TITLE#APK mais recente }" \
             --notes "Versão anterior, guardada como recurso caso a mais recente tenha algum problema (commit ${PREV_SHA::7}). Atenção: como tem um número de versão mais baixo, o Android só a instala depois de desinstalar a atual. Antes de desinstalar, confirma que o indicador mostra Drive ✓ (tudo gravado no dados.json)." \
-            --target "$PREV_SHA" \
+            --target "$GITHUB_SHA" \
             --latest=false
 
       - name: Publicar na secção Releases (apk-latest)
