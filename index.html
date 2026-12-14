@@ -1945,6 +1945,7 @@ function setDriveStatus(s) {
     if (!autosaveTimer) startAutosaveTimer();
     if (sessionReady && dirtyRev > savedRev) scheduleDriveSave(500);
     retryFailedUploads();
+    processEliminatedRenames();
   } else stopAutosaveTimer();
 }
 
@@ -2581,7 +2582,9 @@ async function listDriveChildren(folderId) {
 
 async function reconcilePhotosWithDrive() {
   if (!driveState.connected || !driveState.photosFolderId) return 0;
-  const known = {};
+  // Fotografias eliminadas na app cujo renomear ainda está pendente não
+  // podem voltar a ser associadas à vistoria.
+  const known = pendingEliminatedIds();
   for (const id in state.photos) (state.photos[id] || []).forEach(function(p) { if (p && p.driveId) known[p.driveId] = 1; });
   const top = await listDriveChildren(driveState.photosFolderId);
   let files = top.filter(function(f) { return f.mimeType !== DRIVE_FOLDER_MIME; });
@@ -3709,12 +3712,66 @@ async function removePhoto(itemId, idx) {
   saveState();
   renderPhotoRow(itemId);
 
-  // Apagar no Drive em segundo plano — sem await, sem bloquear o UI.
-  if (driveId && driveState.connected) {
-    driveApiFetch(DRIVE_API_FILES + '/' + driveId, { method: 'DELETE' }).catch(function(e) {
-      console.warn('Não foi possível apagar a foto no Drive:', e);
-    });
-    if (thumbId) driveApiFetch(DRIVE_API_FILES + '/' + thumbId, { method: 'DELETE' }).catch(function() {});
+  // No Drive NADA é apagado: a original e a miniatura são renomeadas com
+  // "_eliminada" antes da extensão. Se o Drive estiver desligado ou o pedido
+  // falhar, o renomear fica numa fila guardada no telemóvel e é feito quando
+  // o Drive voltar a ligar.
+  if (driveId) queueEliminatedRename(driveId, entry.name);
+  if (thumbId) queueEliminatedRename(thumbId, entry.name);
+  processEliminatedRenames();
+}
+
+// ── Fotografias eliminadas na app → renomeadas no Drive ──
+const ELIMINATED_QUEUE_KEY = 'drive_eliminated_renames_v1';
+const ELIMINATED_SUFFIX = '_eliminada';
+let _eliminatedBusy = false;
+
+function eliminatedName(name) {
+  name = name || 'fotografia.jpg';
+  if (/_eliminada(\.[^.]+)?$/i.test(name)) return name;
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? name.slice(0, dot) + ELIMINATED_SUFFIX + name.slice(dot) : name + ELIMINATED_SUFFIX;
+}
+function readEliminatedQueue() {
+  try { return JSON.parse(_storage().getItem(ELIMINATED_QUEUE_KEY) || '[]') || []; } catch (e) { return []; }
+}
+function writeEliminatedQueue(q) {
+  try { _storage().setItem(ELIMINATED_QUEUE_KEY, JSON.stringify(q)); } catch (e) {}
+}
+function queueEliminatedRename(fileId, name) {
+  const q = readEliminatedQueue();
+  if (!q.some(function(x) { return x.id === fileId; })) q.push({ id: fileId, name: name || '' });
+  writeEliminatedQueue(q);
+}
+function pendingEliminatedIds() {
+  const o = {};
+  readEliminatedQueue().forEach(function(x) { o[x.id] = 1; });
+  return o;
+}
+async function processEliminatedRenames() {
+  if (_eliminatedBusy || !driveState.connected) return;
+  _eliminatedBusy = true;
+  try {
+    for (const item of readEliminatedQueue()) {
+      if (!driveState.connected) break;
+      let done = false;
+      try {
+        const res = await driveApiFetch(DRIVE_API_FILES + '/' + item.id + '?fields=id,name', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: eliminatedName(item.name) }),
+        });
+        // 404: o ficheiro já não existe no Drive — nada a renomear.
+        done = res.ok || res.status === 404;
+        if (!done) console.warn('Renomear foto eliminada falhou (' + res.status + '); fica para nova tentativa.');
+      } catch (e) {
+        console.warn('Renomear foto eliminada falhou; fica para nova tentativa:', e);
+      }
+      if (done) writeEliminatedQueue(readEliminatedQueue().filter(function(x) { return x.id !== item.id; }));
+      else break;
+    }
+  } finally {
+    _eliminatedBusy = false;
   }
 }
 
