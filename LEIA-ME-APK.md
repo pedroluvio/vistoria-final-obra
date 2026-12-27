@@ -51,6 +51,7 @@ O mesmo `index.html` serve a PWA (GitHub Pages) e a APK. Dentro da APK o código
 5. **PDF:** com Drive ligado → "PDF guardado no Google Drive". Em modo avião → abre a partilha do Android.
 6. **Voltar:** com uma janela aberta fecha-a; na vistoria, 2 toques seguidos para sair.
 7. **Sincronização:** responde a um item e tira uma fotografia. O indicador passa a "Drive ⟳" e, ~3 s depois, a "Drive ✓". Repete o teste 4 ("Não manter atividades") logo a seguir a uma alteração: ao reabrir, a alteração tem de lá estar.
+8. **Vistorias seguidas sem rede:** em modo avião, responde a uma vistoria e tira uma fotografia. Volta ao início, muda o código ou a morada, escolhe **Começar outra vistoria** e repete. O ecrã inicial mostra "2 vistorias por enviar · ver opções". Desliga o modo avião: o aviso desaparece quando as duas estiverem no Drive, cada uma na sua pasta. Tocar no aviso permite enviar logo ou eliminar do telemóvel.
 
 ## Se algo correr mal
 
